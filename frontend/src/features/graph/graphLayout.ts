@@ -1,6 +1,7 @@
 import { MarkerType, type Edge } from "@xyflow/react";
 import type { GraphEdgeData, GraphNodeData } from "../../types/api";
 import type { CodeGraphFlowNode } from "./GraphNodeCard";
+import type { RadialSpokeEdgeData } from "./RadialSpokeEdge";
 
 export const EDGE_COLORS: Record<string, string> = {
   CALLS: "#818cf8",     // indigo-400
@@ -18,15 +19,189 @@ const TYPE_COLUMN_ORDER: Record<string, number> = {
   method: 3,
 };
 
+/** Pick the highest-degree node in the graph as default radial hub. */
+export function pickDefaultHubId(
+  nodes: GraphNodeData[],
+  edges: GraphEdgeData[]
+): string | null {
+  if (nodes.length === 0) return null;
+  const degree = new Map<string, number>();
+  for (const e of edges) {
+    degree.set(e.source, (degree.get(e.source) ?? 0) + 1);
+    degree.set(e.target, (degree.get(e.target) ?? 0) + 1);
+  }
+  const sorted = [...nodes].sort(
+    (a, b) => (degree.get(b.id) ?? 0) - (degree.get(a.id) ?? 0)
+  );
+  return sorted[0]?.id ?? null;
+}
+
 /**
- * Compute clean, spacious React Flow nodes and edges.
- * - When focusedSymbolId is set, lays out incoming callers/importers on the LEFT,
- *   the focused node in the CENTER, and outgoing callees/imports on the RIGHT.
- * - When in overview mode with a single tier (e.g. Modules only), arranges nodes
- *   into a balanced topological/grid layout instead of one giant vertical stack.
- * - Highlights only the active node's neighborhood and dims unrelated nodes/edges.
+ * Hub-and-spoke radial layout matching circular infographic diagrams:
+ * - Center hub circle (128x128) at (0, 0)
+ * - Incoming callers/importers arranged in a left arc
+ * - Outgoing callees/imports/tests arranged in a right arc
+ * - Straight radial spoke edges trimmed to exact circle radii with connector dots
  */
-export function buildFlowElements(
+export function buildRadialElements(
+  nodes: GraphNodeData[],
+  edges: GraphEdgeData[],
+  hubId: string | null,
+  activeSymbolId: string | null
+): {
+  flowNodes: CodeGraphFlowNode[];
+  flowEdges: Edge[];
+  hiddenCount: number;
+  resolvedHubId: string | null;
+} {
+  if (nodes.length === 0) {
+    return { flowNodes: [], flowEdges: [], hiddenCount: 0, resolvedHubId: null };
+  }
+
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const resolvedHubId =
+    hubId && nodeMap.has(hubId) ? hubId : pickDefaultHubId(nodes, edges);
+
+  if (!resolvedHubId) {
+    return { flowNodes: [], flowEdges: [], hiddenCount: 0, resolvedHubId: null };
+  }
+
+  const hubNode = nodeMap.get(resolvedHubId)!;
+
+  // Partition direct neighbors into left (incoming) and right (outgoing)
+  const leftEntries: { node: GraphNodeData; relType: string }[] = [];
+  const rightEntries: { node: GraphNodeData; relType: string }[] = [];
+  const placedIds = new Set<string>([resolvedHubId]);
+
+  for (const e of edges) {
+    if (e.target === resolvedHubId && nodeMap.has(e.source) && !placedIds.has(e.source)) {
+      placedIds.add(e.source);
+      leftEntries.push({ node: nodeMap.get(e.source)!, relType: e.relationship_type });
+    }
+  }
+  for (const e of edges) {
+    if (e.source === resolvedHubId && nodeMap.has(e.target) && !placedIds.has(e.target)) {
+      placedIds.add(e.target);
+      rightEntries.push({ node: nodeMap.get(e.target)!, relType: e.relationship_type });
+    }
+  }
+
+  const MAX_PER_ARC = 7;
+  const hiddenCount =
+    Math.max(0, leftEntries.length - MAX_PER_ARC) +
+    Math.max(0, rightEntries.length - MAX_PER_ARC);
+
+  const visibleLeft = leftEntries.slice(0, MAX_PER_ARC);
+  const visibleRight = rightEntries.slice(0, MAX_PER_ARC);
+
+  const maxSide = Math.max(visibleLeft.length, visibleRight.length, 1);
+  const radius = Math.max(245, Math.min(390, 175 + maxSide * 42));
+
+  // Place center hub so its center is exactly (0, 0) -> top-left is (-64, -64)
+  const HUB_HALF = 64;
+  const OUTER_HALF = 40;
+
+  const flowNodes: CodeGraphFlowNode[] = [
+    {
+      id: hubNode.id,
+      type: "codeSymbol",
+      position: { x: -HUB_HALF, y: -HUB_HALF },
+      data: {
+        symbol: hubNode,
+        variant: "radial-center",
+        isFocused: true,
+        isHighlighted: activeSymbolId === hubNode.id,
+        isDimmed: false,
+      },
+    },
+  ];
+
+  function placeArc(
+    items: { node: GraphNodeData; relType: string }[],
+    side: "left" | "right"
+  ) {
+    const n = items.length;
+    if (n === 0) return;
+    const maxSpanDeg = Math.min(62, 18 + (n - 1) * 14);
+    const maxSpanRad = (maxSpanDeg * Math.PI) / 180;
+
+    items.forEach((entry, idx) => {
+      const alpha =
+        n === 1 ? 0 : -maxSpanRad + (2 * maxSpanRad * idx) / (n - 1);
+      const cx = (side === "left" ? -1 : 1) * radius * Math.cos(alpha);
+      const cy = radius * Math.sin(alpha);
+
+      const isSelected = activeSymbolId === entry.node.id;
+      const hasOtherSelection = Boolean(
+        activeSymbolId && activeSymbolId !== resolvedHubId && !isSelected
+      );
+
+      flowNodes.push({
+        id: entry.node.id,
+        type: "codeSymbol",
+        position: { x: cx - OUTER_HALF, y: cy - OUTER_HALF },
+        data: {
+          symbol: entry.node,
+          variant: "radial-outer",
+          side,
+          relationTag: entry.relType,
+          isFocused: false,
+          isHighlighted: isSelected,
+          isDimmed: hasOtherSelection,
+        },
+      });
+    });
+  }
+
+  placeArc(visibleLeft, "left");
+  placeArc(visibleRight, "right");
+
+  const visibleIdSet = new Set(flowNodes.map((n) => n.id));
+  const hasOuterSelection = Boolean(
+    activeSymbolId &&
+      activeSymbolId !== resolvedHubId &&
+      visibleIdSet.has(activeSymbolId)
+  );
+
+  // Build straight spoke edges connecting center hub to visible outer nodes
+  const flowEdges: Edge[] = edges
+    .filter(
+      (e) =>
+        (e.source === resolvedHubId || e.target === resolvedHubId) &&
+        visibleIdSet.has(e.source) &&
+        visibleIdSet.has(e.target)
+    )
+    .map((e, idx) => {
+      const color = EDGE_COLORS[e.relationship_type] ?? "#818cf8";
+      const touchesActive =
+        Boolean(activeSymbolId) &&
+        (e.source === activeSymbolId || e.target === activeSymbolId);
+
+      const edgeData: RadialSpokeEdgeData = {
+        relationshipType: e.relationship_type,
+        color,
+        sourceRadius: e.source === resolvedHubId ? HUB_HALF : OUTER_HALF,
+        targetRadius: e.target === resolvedHubId ? HUB_HALF : OUTER_HALF,
+        showLabel: touchesActive && activeSymbolId !== resolvedHubId,
+        dimmed: hasOuterSelection && !touchesActive,
+      };
+
+      return {
+        id: `spoke-${e.source}-${e.target}-${e.relationship_type}-${idx}`,
+        source: e.source,
+        target: e.target,
+        type: "radialSpoke",
+        data: edgeData,
+      };
+    });
+
+  return { flowNodes, flowEdges, hiddenCount, resolvedHubId };
+}
+
+/**
+ * Clean layered layout for inspecting full multi-hop symbol graphs.
+ */
+export function buildLayeredElements(
   nodes: GraphNodeData[],
   edges: GraphEdgeData[],
   focusedSymbolId: string | null,
@@ -38,8 +213,6 @@ export function buildFlowElements(
   const rowSpacing = 96;
 
   if (focusedSymbolId && nodes.some((n) => n.id === focusedSymbolId)) {
-    // Directed left-to-right flow centered on focusedSymbolId:
-    // negative cols = incoming predecessors, 0 = focus, positive cols = outgoing successors
     const incoming = new Map<string, string[]>();
     const outgoing = new Map<string, string[]>();
     for (const e of edges) {
@@ -101,18 +274,14 @@ export function buildFlowElements(
     });
 
     if (distinctTypes.size <= 1) {
-      // Single-tier overview (e.g., Module Map): arrange in a balanced 2D grid
       const cols = Math.max(2, Math.min(5, Math.ceil(Math.sqrt(sorted.length))));
       sorted.forEach((sym, i) => {
-        const col = i % cols;
-        const row = Math.floor(i / cols);
         positionMap.set(sym.id, {
-          x: col * colSpacing,
-          y: row * rowSpacing,
+          x: (i % cols) * colSpacing,
+          y: Math.floor(i / cols) * rowSpacing,
         });
       });
     } else {
-      // Multi-tier overview: group by symbol_type tier, wrapping tall tiers into sub-columns
       const maxPerSubCol = 9;
       const tiers = new Map<number, GraphNodeData[]>();
       for (const n of sorted) {
@@ -138,7 +307,6 @@ export function buildFlowElements(
     }
   }
 
-  // Compute direct neighborhood of activeSymbolId for clean highlighting
   const highlightedIds = new Set<string>();
   if (activeSymbolId) {
     highlightedIds.add(activeSymbolId);
@@ -156,6 +324,7 @@ export function buildFlowElements(
     position: positionMap.get(sym.id) ?? { x: 0, y: 0 },
     data: {
       symbol: sym,
+      variant: "layered",
       isFocused: sym.id === focusedSymbolId,
       isHighlighted: hasSelection && highlightedIds.has(sym.id),
       isDimmed: hasSelection && !highlightedIds.has(sym.id),
@@ -180,7 +349,6 @@ export function buildFlowElements(
       source: e.source,
       target: e.target,
       type: "smoothstep",
-      // Only show edge labels and subtle animation on edges connected to the selected node!
       label: isConnectedToActive ? e.relationship_type : undefined,
       animated: isConnectedToActive && e.relationship_type === "CALLS",
       style: {

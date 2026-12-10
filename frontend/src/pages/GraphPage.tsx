@@ -13,7 +13,9 @@ import {
   Crosshair,
   FileCode2,
   GitFork,
+  LayoutGrid,
   Network,
+  Orbit,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -29,7 +31,12 @@ import type {
 import { SymbolTypeBadge } from "../components/StatusBadge";
 import { EmptyState, ErrorBanner, LoadingSkeleton } from "../components/UiPrimitives";
 import { GraphNodeCard, type CodeGraphFlowNode } from "../features/graph/GraphNodeCard";
-import { buildFlowElements, EDGE_COLORS } from "../features/graph/graphLayout";
+import { RadialSpokeEdge } from "../features/graph/RadialSpokeEdge";
+import {
+  buildLayeredElements,
+  buildRadialElements,
+  EDGE_COLORS,
+} from "../features/graph/graphLayout";
 
 interface GraphPageProps {
   repo: Repository | null;
@@ -39,6 +46,7 @@ interface GraphPageProps {
   onAnalyzeImpact: (symbolId: string) => void;
 }
 
+type LayoutMode = "radial" | "layered";
 type ViewPreset = "modules" | "calls" | "all";
 
 const ALL_NODE_TYPES = ["module", "class", "function", "method"];
@@ -76,6 +84,7 @@ const PRESETS: Record<
 };
 
 const nodeTypes = { codeSymbol: GraphNodeCard };
+const edgeTypes = { radialSpoke: RadialSpokeEdge };
 
 export function GraphPage({
   repo,
@@ -88,30 +97,32 @@ export function GraphPage({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [preset, setPreset] = useState<ViewPreset>(
-    focusedSymbolId ? "all" : "modules"
-  );
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>("radial");
+  const [preset, setPreset] = useState<ViewPreset>("all");
   const [showFilters, setShowFilters] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [appliedSearch, setAppliedSearch] = useState("");
   const [depth, setDepth] = useState(1);
-  const [maxNodes, setMaxNodes] = useState(PRESETS.modules.maxNodes);
+  const [maxNodes, setMaxNodes] = useState(PRESETS.all.maxNodes);
   const [selectedNodeTypes, setSelectedNodeTypes] = useState<string[]>(
-    focusedSymbolId ? ALL_NODE_TYPES : PRESETS.modules.nodeTypes
+    ALL_NODE_TYPES
   );
   const [selectedEdgeTypes, setSelectedEdgeTypes] = useState<string[]>(
-    focusedSymbolId ? PRESETS.all.edgeTypes : PRESETS.modules.edgeTypes
+    PRESETS.all.edgeTypes
   );
 
   const [selectedSymbolId, setSelectedSymbolId] = useState<string | null>(
     focusedSymbolId
   );
+  const [resolvedHubId, setResolvedHubId] = useState<string | null>(
+    focusedSymbolId
+  );
+  const [hiddenRadialCount, setHiddenRadialCount] = useState(0);
   const [symbolDetail, setSymbolDetail] = useState<SymbolDetailResponse | null>(
     null
   );
   const [loadingDetail, setLoadingDetail] = useState(false);
 
-  // Switch cleanly to full edge/node set when jumping into a focused symbol neighborhood
   useEffect(() => {
     if (focusedSymbolId) {
       setPreset("all");
@@ -128,7 +139,7 @@ export function GraphPage({
     try {
       const res = await api.getGraph(repo.id, {
         center_symbol_id: focusedSymbolId ?? undefined,
-        depth,
+        depth: layoutMode === "radial" ? 1 : depth,
         symbol_types: selectedNodeTypes,
         relationship_types: selectedEdgeTypes,
         search: appliedSearch || undefined,
@@ -146,6 +157,7 @@ export function GraphPage({
     repo?.id,
     repo?.status,
     focusedSymbolId,
+    layoutMode,
     depth,
     selectedNodeTypes,
     selectedEdgeTypes,
@@ -188,17 +200,43 @@ export function GraphPage({
     if (!graphData) {
       setNodes([]);
       setEdges([]);
+      setResolvedHubId(null);
+      setHiddenRadialCount(0);
       return;
     }
-    const { flowNodes, flowEdges } = buildFlowElements(
-      graphData.nodes,
-      graphData.edges,
-      focusedSymbolId,
-      activeHighlightId
-    );
-    setNodes(flowNodes);
-    setEdges(flowEdges);
-  }, [graphData, focusedSymbolId, activeHighlightId, setNodes, setEdges]);
+
+    if (layoutMode === "radial") {
+      const { flowNodes, flowEdges, hiddenCount, resolvedHubId: rHub } =
+        buildRadialElements(
+          graphData.nodes,
+          graphData.edges,
+          focusedSymbolId,
+          activeHighlightId
+        );
+      setNodes(flowNodes);
+      setEdges(flowEdges);
+      setResolvedHubId(rHub);
+      setHiddenRadialCount(hiddenCount);
+    } else {
+      const { flowNodes, flowEdges } = buildLayeredElements(
+        graphData.nodes,
+        graphData.edges,
+        focusedSymbolId,
+        activeHighlightId
+      );
+      setNodes(flowNodes);
+      setEdges(flowEdges);
+      setResolvedHubId(focusedSymbolId);
+      setHiddenRadialCount(0);
+    }
+  }, [
+    graphData,
+    layoutMode,
+    focusedSymbolId,
+    activeHighlightId,
+    setNodes,
+    setEdges,
+  ]);
 
   const onNodeClick: NodeMouseHandler<CodeGraphFlowNode> = (_e, node) => {
     setSelectedSymbolId(node.id);
@@ -246,7 +284,7 @@ export function GraphPage({
     setSearchTerm("");
     setAppliedSearch("");
     setSelectedSymbolId(null);
-    applyPreset("modules");
+    applyPreset("all");
   }
 
   if (!repo || repo.status !== "completed") {
@@ -259,13 +297,64 @@ export function GraphPage({
     );
   }
 
+  const hubOptions = graphData?.nodes ?? [];
+
   return (
     <div className="h-[calc(100vh-118px)] flex flex-col gap-3">
       {/* Compact Primary Toolbar */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-3.5 py-2.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* View Presets */}
-          <div className="flex items-center gap-2 flex-wrap">
+          {/* Layout Mode + View Presets */}
+          <div className="flex items-center gap-2.5 flex-wrap">
+            {/* Radial vs Layered switcher */}
+            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setLayoutMode("radial")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer ${
+                  layoutMode === "radial"
+                    ? "bg-indigo-600 text-white"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Orbit className="w-3.5 h-3.5" />
+                Radial Hub
+              </button>
+              <button
+                type="button"
+                onClick={() => setLayoutMode("layered")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer ${
+                  layoutMode === "layered"
+                    ? "bg-indigo-600 text-white"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                Layered
+              </button>
+            </div>
+
+            {/* Hub selector in Radial mode */}
+            {layoutMode === "radial" && hubOptions.length > 0 && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
+                <span>Center:</span>
+                <select
+                  value={resolvedHubId ?? ""}
+                  onChange={(e) => {
+                    onFocusSymbolChange(e.target.value || null);
+                  }}
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs font-mono text-zinc-100 max-w-[200px]"
+                >
+                  {hubOptions.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.qualified_name} ({n.symbol_type})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            {/* Presets */}
             <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
               {(Object.keys(PRESETS) as ViewPreset[]).map((key) => (
                 <button
@@ -274,7 +363,7 @@ export function GraphPage({
                   onClick={() => applyPreset(key)}
                   className={`rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer ${
                     preset === key && !focusedSymbolId
-                      ? "bg-indigo-600 text-white"
+                      ? "bg-zinc-800 text-zinc-100"
                       : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
@@ -283,24 +372,23 @@ export function GraphPage({
               ))}
             </div>
 
-            {focusedSymbolId && (
-              <div className="inline-flex items-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-xs text-indigo-200">
+            {layoutMode === "layered" && focusedSymbolId && (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-xs text-indigo-200">
                 <Crosshair className="w-3.5 h-3.5 text-indigo-400" />
-                <span>Neighborhood</span>
                 <select
                   value={depth}
                   onChange={(e) => setDepth(Number(e.target.value))}
-                  className="rounded border border-indigo-500/30 bg-zinc-950 px-1.5 py-0.5 text-[11px] text-zinc-100"
+                  className="bg-transparent text-[11px] text-zinc-100 focus:outline-none"
                 >
-                  <option value={1}>1 hop</option>
-                  <option value={2}>2 hops</option>
-                  <option value={3}>3 hops</option>
+                  <option value={1} className="bg-zinc-900">1 hop</option>
+                  <option value={2} className="bg-zinc-900">2 hops</option>
+                  <option value={3} className="bg-zinc-900">3 hops</option>
                 </select>
               </div>
             )}
           </div>
 
-          {/* Search + Filters Toggle + Count */}
+          {/* Search + Filters + Reset */}
           <div className="flex items-center gap-2 flex-wrap">
             <form onSubmit={handleSearchSubmit} className="flex items-center gap-1.5">
               <div className="relative">
@@ -310,7 +398,7 @@ export function GraphPage({
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
                   placeholder="Find symbol..."
-                  className="rounded-lg border border-zinc-800 bg-zinc-950 pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 w-44"
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 w-40"
                 />
               </div>
               <button
@@ -343,13 +431,6 @@ export function GraphPage({
                 <RotateCcw className="w-3 h-3" />
                 Reset
               </button>
-            )}
-
-            {graphData && (
-              <span className="font-mono text-[11px] text-zinc-500 pl-1">
-                {graphData.nodes.length}/{graphData.total_nodes} nodes ·{" "}
-                {graphData.edges.length} edges
-              </span>
             )}
           </div>
         </div>
@@ -416,7 +497,7 @@ export function GraphPage({
               >
                 <option value={25}>25</option>
                 <option value={50}>50</option>
-                <option value={100}>100</option>
+                <option value={75}>75</option>
                 <option value={150}>150</option>
               </select>
             </label>
@@ -426,7 +507,7 @@ export function GraphPage({
 
       {error && <ErrorBanner message={error} onRetry={() => void fetchGraph()} />}
 
-      {/* Canvas Container (full width unless a node is selected) */}
+      {/* Canvas Container */}
       <div className="flex-1 min-h-0 flex gap-3 relative">
         <div className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 relative overflow-hidden min-h-[440px]">
           {loading ? (
@@ -448,16 +529,18 @@ export function GraphPage({
             </div>
           ) : (
             <ReactFlow
+              key={`${layoutMode}-${resolvedHubId ?? "none"}-${preset}`}
               nodes={nodes}
               edges={edges}
               nodeTypes={nodeTypes}
+              edgeTypes={edgeTypes}
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
               onNodeClick={onNodeClick}
               onNodeDoubleClick={onNodeDoubleClick}
               onPaneClick={() => setSelectedSymbolId(null)}
               fitView
-              fitViewOptions={{ padding: 0.25 }}
+              fitViewOptions={{ padding: layoutMode === "radial" ? 0.35 : 0.25 }}
               minZoom={0.15}
               maxZoom={2}
             >
@@ -472,6 +555,18 @@ export function GraphPage({
             </ReactFlow>
           )}
 
+          {/* Arc side headers in Radial mode */}
+          {layoutMode === "radial" && nodes.length > 1 && (
+            <>
+              <div className="pointer-events-none absolute top-3 left-4 z-10 text-[10px] font-mono uppercase tracking-wider text-zinc-500">
+                ← Incoming (Callers / Importers)
+              </div>
+              <div className="pointer-events-none absolute top-3 right-4 z-10 text-[10px] font-mono uppercase tracking-wider text-zinc-500">
+                Outgoing (Callees / Imports) →
+              </div>
+            </>
+          )}
+
           {/* Compact Legend & Tip Overlay */}
           <div className="pointer-events-none absolute bottom-3 left-14 z-10 hidden sm:flex items-center gap-3 rounded-lg border border-zinc-800/90 bg-zinc-950/90 px-3 py-1.5 text-[11px] text-zinc-400 backdrop-blur-sm">
             {selectedEdgeTypes.map((et) => (
@@ -483,8 +578,13 @@ export function GraphPage({
                 {et}
               </span>
             ))}
+            {hiddenRadialCount > 0 && (
+              <span className="text-amber-300 pl-1 border-l border-zinc-800">
+                +{hiddenRadialCount} more neighbors (open Layered view)
+              </span>
+            )}
             <span className="text-zinc-600 pl-1 border-l border-zinc-800">
-              Click: highlight · Double-click: focus
+              Click: details · Double-click: center hub
             </span>
           </div>
         </div>
@@ -534,7 +634,7 @@ export function GraphPage({
                     className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white transition-colors cursor-pointer"
                   >
                     <Crosshair className="w-3.5 h-3.5" />
-                    Focus Neighborhood
+                    Center Hub Here
                   </button>
                   <div className="grid grid-cols-2 gap-2">
                     <button

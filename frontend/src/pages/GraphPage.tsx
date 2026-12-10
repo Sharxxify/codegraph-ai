@@ -16,6 +16,8 @@ import {
   Network,
   RotateCcw,
   Search,
+  SlidersHorizontal,
+  X,
 } from "lucide-react";
 import { api } from "../services/api";
 import type {
@@ -27,7 +29,7 @@ import type {
 import { SymbolTypeBadge } from "../components/StatusBadge";
 import { EmptyState, ErrorBanner, LoadingSkeleton } from "../components/UiPrimitives";
 import { GraphNodeCard, type CodeGraphFlowNode } from "../features/graph/GraphNodeCard";
-import { buildFlowElements } from "../features/graph/graphLayout";
+import { buildFlowElements, EDGE_COLORS } from "../features/graph/graphLayout";
 
 interface GraphPageProps {
   repo: Repository | null;
@@ -36,6 +38,8 @@ interface GraphPageProps {
   onInspectSource: (target: SourceInspectionTarget) => void;
   onAnalyzeImpact: (symbolId: string) => void;
 }
+
+type ViewPreset = "modules" | "calls" | "all";
 
 const ALL_NODE_TYPES = ["module", "class", "function", "method"];
 const ALL_EDGE_TYPES = [
@@ -46,6 +50,30 @@ const ALL_EDGE_TYPES = [
   "EXPORTS",
   "TESTS",
 ];
+
+const PRESETS: Record<
+  ViewPreset,
+  { label: string; nodeTypes: string[]; edgeTypes: string[]; maxNodes: number }
+> = {
+  modules: {
+    label: "Modules & Imports",
+    nodeTypes: ["module"],
+    edgeTypes: ["IMPORTS"],
+    maxNodes: 45,
+  },
+  calls: {
+    label: "Call Graph",
+    nodeTypes: ["class", "function", "method"],
+    edgeTypes: ["CALLS", "INHERITS", "TESTS"],
+    maxNodes: 50,
+  },
+  all: {
+    label: "All Symbols",
+    nodeTypes: ["module", "class", "function", "method"],
+    edgeTypes: ["CALLS", "IMPORTS", "INHERITS", "TESTS"],
+    maxNodes: 75,
+  },
+};
 
 const nodeTypes = { codeSymbol: GraphNodeCard };
 
@@ -60,21 +88,20 @@ export function GraphPage({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [preset, setPreset] = useState<ViewPreset>(
+    focusedSymbolId ? "all" : "modules"
+  );
+  const [showFilters, setShowFilters] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [appliedSearch, setAppliedSearch] = useState("");
   const [depth, setDepth] = useState(1);
-  const [selectedNodeTypes, setSelectedNodeTypes] = useState<string[]>([
-    "module",
-    "class",
-    "function",
-    "method",
-  ]);
-  const [selectedEdgeTypes, setSelectedEdgeTypes] = useState<string[]>([
-    "CALLS",
-    "IMPORTS",
-    "INHERITS",
-    "TESTS",
-  ]);
+  const [maxNodes, setMaxNodes] = useState(PRESETS.modules.maxNodes);
+  const [selectedNodeTypes, setSelectedNodeTypes] = useState<string[]>(
+    focusedSymbolId ? ALL_NODE_TYPES : PRESETS.modules.nodeTypes
+  );
+  const [selectedEdgeTypes, setSelectedEdgeTypes] = useState<string[]>(
+    focusedSymbolId ? PRESETS.all.edgeTypes : PRESETS.modules.edgeTypes
+  );
 
   const [selectedSymbolId, setSelectedSymbolId] = useState<string | null>(
     focusedSymbolId
@@ -83,6 +110,16 @@ export function GraphPage({
     null
   );
   const [loadingDetail, setLoadingDetail] = useState(false);
+
+  // Switch cleanly to full edge/node set when jumping into a focused symbol neighborhood
+  useEffect(() => {
+    if (focusedSymbolId) {
+      setPreset("all");
+      setSelectedNodeTypes(ALL_NODE_TYPES);
+      setSelectedEdgeTypes(PRESETS.all.edgeTypes);
+      setSelectedSymbolId(focusedSymbolId);
+    }
+  }, [focusedSymbolId]);
 
   const fetchGraph = useCallback(async () => {
     if (!repo || repo.status !== "completed") return;
@@ -95,7 +132,7 @@ export function GraphPage({
         symbol_types: selectedNodeTypes,
         relationship_types: selectedEdgeTypes,
         search: appliedSearch || undefined,
-        max_nodes: 120,
+        max_nodes: maxNodes,
       });
       setGraphData(res);
     } catch (err) {
@@ -113,17 +150,12 @@ export function GraphPage({
     selectedNodeTypes,
     selectedEdgeTypes,
     appliedSearch,
+    maxNodes,
   ]);
 
   useEffect(() => {
     void fetchGraph();
   }, [fetchGraph]);
-
-  useEffect(() => {
-    if (focusedSymbolId) {
-      setSelectedSymbolId(focusedSymbolId);
-    }
-  }, [focusedSymbolId]);
 
   useEffect(() => {
     if (!repo || !selectedSymbolId || repo.status !== "completed") {
@@ -150,6 +182,8 @@ export function GraphPage({
   const [nodes, setNodes, onNodesChange] = useNodesState<CodeGraphFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
+  const activeHighlightId = selectedSymbolId ?? focusedSymbolId;
+
   useEffect(() => {
     if (!graphData) {
       setNodes([]);
@@ -159,17 +193,35 @@ export function GraphPage({
     const { flowNodes, flowEdges } = buildFlowElements(
       graphData.nodes,
       graphData.edges,
-      focusedSymbolId
+      focusedSymbolId,
+      activeHighlightId
     );
     setNodes(flowNodes);
     setEdges(flowEdges);
-  }, [graphData, focusedSymbolId, setNodes, setEdges]);
+  }, [graphData, focusedSymbolId, activeHighlightId, setNodes, setEdges]);
 
   const onNodeClick: NodeMouseHandler<CodeGraphFlowNode> = (_e, node) => {
     setSelectedSymbolId(node.id);
   };
 
-  function toggleItem(list: string[], value: string, setter: (v: string[]) => void) {
+  const onNodeDoubleClick: NodeMouseHandler<CodeGraphFlowNode> = (_e, node) => {
+    onFocusSymbolChange(node.id);
+  };
+
+  function applyPreset(next: ViewPreset) {
+    setPreset(next);
+    onFocusSymbolChange(null);
+    setSelectedSymbolId(null);
+    setSelectedNodeTypes(PRESETS[next].nodeTypes);
+    setSelectedEdgeTypes(PRESETS[next].edgeTypes);
+    setMaxNodes(PRESETS[next].maxNodes);
+  }
+
+  function toggleItem(
+    list: string[],
+    value: string,
+    setter: (v: string[]) => void
+  ) {
     if (list.includes(value)) {
       if (list.length > 1) setter(list.filter((x) => x !== value));
     } else {
@@ -179,8 +231,22 @@ export function GraphPage({
 
   function handleSearchSubmit(e: FormEvent) {
     e.preventDefault();
+    const cleaned = searchTerm.trim();
     onFocusSymbolChange(null);
-    setAppliedSearch(searchTerm.trim());
+    setSelectedSymbolId(null);
+    if (cleaned) {
+      setPreset("all");
+      setSelectedNodeTypes(ALL_NODE_TYPES);
+      setSelectedEdgeTypes(PRESETS.all.edgeTypes);
+    }
+    setAppliedSearch(cleaned);
+  }
+
+  function handleReset() {
+    setSearchTerm("");
+    setAppliedSearch("");
+    setSelectedSymbolId(null);
+    applyPreset("modules");
   }
 
   if (!repo || repo.status !== "completed") {
@@ -195,133 +261,190 @@ export function GraphPage({
 
   return (
     <div className="h-[calc(100vh-118px)] flex flex-col gap-3">
-      {/* Controls & Filters */}
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 space-y-2.5">
+      {/* Compact Primary Toolbar */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-3.5 py-2.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <form onSubmit={handleSearchSubmit} className="flex items-center gap-2">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search symbol name..."
-                className="rounded-lg border border-zinc-800 bg-zinc-950 pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 w-56"
-              />
+          {/* View Presets */}
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
+              {(Object.keys(PRESETS) as ViewPreset[]).map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => applyPreset(key)}
+                  className={`rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer ${
+                    preset === key && !focusedSymbolId
+                      ? "bg-indigo-600 text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {PRESETS[key].label}
+                </button>
+              ))}
             </div>
-            <button
-              type="submit"
-              className="rounded-lg bg-zinc-800 hover:bg-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer"
-            >
-              Filter
-            </button>
-            {(appliedSearch || focusedSymbolId) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchTerm("");
-                  setAppliedSearch("");
-                  onFocusSymbolChange(null);
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Reset
-              </button>
-            )}
-          </form>
 
-          <div className="flex items-center gap-3 text-xs text-zinc-400">
             {focusedSymbolId && (
-              <label className="inline-flex items-center gap-1.5">
-                <span>Neighborhood depth:</span>
+              <div className="inline-flex items-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-xs text-indigo-200">
+                <Crosshair className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Neighborhood</span>
                 <select
                   value={depth}
                   onChange={(e) => setDepth(Number(e.target.value))}
-                  className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
+                  className="rounded border border-indigo-500/30 bg-zinc-950 px-1.5 py-0.5 text-[11px] text-zinc-100"
                 >
                   <option value={1}>1 hop</option>
                   <option value={2}>2 hops</option>
                   <option value={3}>3 hops</option>
                 </select>
-              </label>
+              </div>
             )}
+          </div>
+
+          {/* Search + Filters Toggle + Count */}
+          <div className="flex items-center gap-2 flex-wrap">
+            <form onSubmit={handleSearchSubmit} className="flex items-center gap-1.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Find symbol..."
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 w-44"
+                />
+              </div>
+              <button
+                type="submit"
+                className="rounded-lg bg-zinc-800 hover:bg-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer"
+              >
+                Find
+              </button>
+            </form>
+
+            <button
+              type="button"
+              onClick={() => setShowFilters((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                showFilters
+                  ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-200"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Filters
+            </button>
+
+            {(appliedSearch || focusedSymbolId || selectedSymbolId) && (
+              <button
+                type="button"
+                onClick={handleReset}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Reset
+              </button>
+            )}
+
             {graphData && (
-              <span className="font-mono text-[11px] text-zinc-400">
-                Showing {graphData.nodes.length}/{graphData.total_nodes} nodes ·{" "}
-                {graphData.edges.length}/{graphData.total_edges} edges
+              <span className="font-mono text-[11px] text-zinc-500 pl-1">
+                {graphData.nodes.length}/{graphData.total_nodes} nodes ·{" "}
+                {graphData.edges.length} edges
               </span>
             )}
           </div>
         </div>
 
-        {/* Node & Edge type toggles */}
-        <div className="flex flex-wrap items-center gap-4 text-[11px]">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-zinc-500 uppercase tracking-wider font-semibold mr-1">
-              Nodes:
-            </span>
-            {ALL_NODE_TYPES.map((nt) => {
-              const active = selectedNodeTypes.includes(nt);
-              return (
-                <button
-                  key={nt}
-                  type="button"
-                  onClick={() =>
-                    toggleItem(selectedNodeTypes, nt, setSelectedNodeTypes)
-                  }
-                  className={`rounded px-2 py-0.5 font-mono uppercase border transition-colors cursor-pointer ${
-                    active
-                      ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-300"
-                      : "border-zinc-800 bg-zinc-950 text-zinc-500"
-                  }`}
-                >
-                  {nt}
-                </button>
-              );
-            })}
-          </div>
+        {/* Collapsible Fine-Grained Filters */}
+        {showFilters && (
+          <div className="pt-2.5 border-t border-zinc-800/80 flex flex-wrap items-center gap-4 text-[11px]">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-zinc-500 uppercase tracking-wider font-semibold">
+                Nodes:
+              </span>
+              {ALL_NODE_TYPES.map((nt) => {
+                const active = selectedNodeTypes.includes(nt);
+                return (
+                  <button
+                    key={nt}
+                    type="button"
+                    onClick={() =>
+                      toggleItem(selectedNodeTypes, nt, setSelectedNodeTypes)
+                    }
+                    className={`rounded px-2 py-0.5 font-mono uppercase border transition-colors cursor-pointer ${
+                      active
+                        ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-300"
+                        : "border-zinc-800 bg-zinc-950 text-zinc-500"
+                    }`}
+                  >
+                    {nt}
+                  </button>
+                );
+              })}
+            </div>
 
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-zinc-500 uppercase tracking-wider font-semibold mr-1">
-              Edges:
-            </span>
-            {ALL_EDGE_TYPES.map((et) => {
-              const active = selectedEdgeTypes.includes(et);
-              return (
-                <button
-                  key={et}
-                  type="button"
-                  onClick={() =>
-                    toggleItem(selectedEdgeTypes, et, setSelectedEdgeTypes)
-                  }
-                  className={`rounded px-2 py-0.5 font-mono uppercase border transition-colors cursor-pointer ${
-                    active
-                      ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
-                      : "border-zinc-800 bg-zinc-950 text-zinc-500"
-                  }`}
-                >
-                  {et}
-                </button>
-              );
-            })}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-zinc-500 uppercase tracking-wider font-semibold">
+                Edges:
+              </span>
+              {ALL_EDGE_TYPES.map((et) => {
+                const active = selectedEdgeTypes.includes(et);
+                return (
+                  <button
+                    key={et}
+                    type="button"
+                    onClick={() =>
+                      toggleItem(selectedEdgeTypes, et, setSelectedEdgeTypes)
+                    }
+                    className={`rounded px-2 py-0.5 font-mono uppercase border transition-colors cursor-pointer ${
+                      active
+                        ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                        : "border-zinc-800 bg-zinc-950 text-zinc-500"
+                    }`}
+                  >
+                    {et}
+                  </button>
+                );
+              })}
+            </div>
+
+            <label className="inline-flex items-center gap-1.5 text-zinc-400">
+              <span>Max nodes:</span>
+              <select
+                value={maxNodes}
+                onChange={(e) => setMaxNodes(Number(e.target.value))}
+                className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-zinc-200"
+              >
+                <option value={25}>25</option>
+                <option value={50}>50</option>
+                <option value={100}>100</option>
+                <option value={150}>150</option>
+              </select>
+            </label>
           </div>
-        </div>
+        )}
       </div>
 
       {error && <ErrorBanner message={error} onRetry={() => void fetchGraph()} />}
 
-      {/* Main Canvas + Details Split */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3">
-        {/* React Flow Canvas */}
-        <div className="lg:col-span-8 xl:col-span-9 rounded-xl border border-zinc-800 bg-zinc-950 relative overflow-hidden min-h-[420px]">
+      {/* Canvas Container (full width unless a node is selected) */}
+      <div className="flex-1 min-h-0 flex gap-3 relative">
+        <div className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 relative overflow-hidden min-h-[440px]">
           {loading ? (
             <div className="p-6">
               <LoadingSkeleton rows={6} />
             </div>
           ) : nodes.length === 0 ? (
-            <div className="h-full flex items-center justify-center p-6 text-sm text-zinc-500">
-              No symbols match the current graph filters.
+            <div className="h-full flex flex-col items-center justify-center p-6 gap-3 text-sm text-zinc-500">
+              <p>No symbols match the current view or filters.</p>
+              {preset !== "all" && (
+                <button
+                  type="button"
+                  onClick={() => applyPreset("all")}
+                  className="rounded-lg bg-zinc-800 hover:bg-zinc-700 px-3 py-1.5 text-xs text-zinc-200 cursor-pointer"
+                >
+                  Switch to All Symbols
+                </button>
+              )}
             </div>
           ) : (
             <ReactFlow
@@ -331,114 +454,158 @@ export function GraphPage({
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
               onNodeClick={onNodeClick}
+              onNodeDoubleClick={onNodeDoubleClick}
+              onPaneClick={() => setSelectedSymbolId(null)}
               fitView
+              fitViewOptions={{ padding: 0.25 }}
               minZoom={0.15}
               maxZoom={2}
             >
-              <Background color="#27272a" gap={20} size={1} />
-              <Controls />
-              <MiniMap nodeColor="#6366f1" maskColor="rgba(9, 9, 11, 0.75)" />
+              <Background color="#27272a" gap={24} size={1} />
+              <Controls showInteractive={false} />
+              <MiniMap
+                nodeColor="#6366f1"
+                maskColor="rgba(9, 9, 11, 0.78)"
+                pannable
+                zoomable
+              />
             </ReactFlow>
           )}
+
+          {/* Compact Legend & Tip Overlay */}
+          <div className="pointer-events-none absolute bottom-3 left-14 z-10 hidden sm:flex items-center gap-3 rounded-lg border border-zinc-800/90 bg-zinc-950/90 px-3 py-1.5 text-[11px] text-zinc-400 backdrop-blur-sm">
+            {selectedEdgeTypes.map((et) => (
+              <span key={et} className="inline-flex items-center gap-1.5 font-mono">
+                <span
+                  className="w-2.5 h-0.5 rounded-full"
+                  style={{ backgroundColor: EDGE_COLORS[et] ?? "#71717a" }}
+                />
+                {et}
+              </span>
+            ))}
+            <span className="text-zinc-600 pl-1 border-l border-zinc-800">
+              Click: highlight · Double-click: focus
+            </span>
+          </div>
         </div>
 
-        {/* Symbol Details Panel */}
-        <aside className="lg:col-span-4 xl:col-span-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 overflow-y-auto flex flex-col gap-4">
-          {!selectedSymbolId ? (
-            <div className="text-xs text-zinc-500 my-auto text-center py-8">
-              Click any node in the graph to inspect its location, relationships, and source code.
+        {/* Slide-in Details Panel (only rendered when a node is selected) */}
+        {selectedSymbolId && (
+          <aside className="w-80 xl:w-96 shrink-0 rounded-xl border border-zinc-800 bg-zinc-900/90 p-4 overflow-y-auto flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-2 border-b border-zinc-800 pb-3">
+              {loadingDetail ? (
+                <div className="flex-1">
+                  <LoadingSkeleton rows={1} />
+                </div>
+              ) : symbolDetail ? (
+                <div className="space-y-1.5 min-w-0">
+                  <SymbolTypeBadge
+                    symbolType={symbolDetail.symbol_type}
+                    isTest={symbolDetail.is_test}
+                  />
+                  <h3 className="text-sm font-bold font-mono text-zinc-100 break-words pt-0.5">
+                    {symbolDetail.qualified_name}
+                  </h3>
+                  <p className="text-xs font-mono text-zinc-400 break-all">
+                    {symbolDetail.file_path}:L{symbolDetail.start_line}–L
+                    {symbolDetail.end_line}
+                  </p>
+                </div>
+              ) : (
+                <div className="text-xs text-zinc-500">Details unavailable</div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setSelectedSymbolId(null)}
+                aria-label="Close symbol details"
+                className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-          ) : loadingDetail ? (
-            <LoadingSkeleton rows={4} />
-          ) : !symbolDetail ? (
-            <div className="text-xs text-zinc-500">
-              Symbol details unavailable.
-            </div>
-          ) : (
-            <>
-              <div className="space-y-1.5 border-b border-zinc-800 pb-3">
-                <SymbolTypeBadge
-                  symbolType={symbolDetail.symbol_type}
-                  isTest={symbolDetail.is_test}
+
+            {!loadingDetail && symbolDetail && (
+              <>
+                <div className="grid grid-cols-1 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onFocusSymbolChange(symbolDetail.id)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white transition-colors cursor-pointer"
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                    Focus Neighborhood
+                  </button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onInspectSource({
+                          filePath: symbolDetail.file_path,
+                          startLine: symbolDetail.start_line,
+                          endLine: symbolDetail.end_line,
+                          symbolId: symbolDetail.id,
+                        })
+                      }
+                      className="inline-flex items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer"
+                    >
+                      <FileCode2 className="w-3.5 h-3.5 text-sky-400" />
+                      Full Source
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAnalyzeImpact(symbolDetail.id)}
+                      className="inline-flex items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer"
+                    >
+                      <GitFork className="w-3.5 h-3.5 text-amber-400" />
+                      Impact
+                    </button>
+                  </div>
+                </div>
+
+                {symbolDetail.docstring && (
+                  <div className="text-xs text-zinc-300 bg-zinc-950 border border-zinc-800 rounded-lg p-2.5">
+                    {symbolDetail.docstring}
+                  </div>
+                )}
+
+                {symbolDetail.source_snippet && (
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 overflow-x-auto">
+                    <pre className="text-[11px] font-mono text-zinc-300 whitespace-pre">
+                      {symbolDetail.source_snippet.slice(0, 600)}
+                    </pre>
+                  </div>
+                )}
+
+                <RelationSection
+                  label="Callers"
+                  items={symbolDetail.callers.map((c) => c.source)}
+                  onSelect={(id) => setSelectedSymbolId(id)}
                 />
-                <h3 className="text-sm font-bold font-mono text-zinc-100 break-words pt-1">
-                  {symbolDetail.qualified_name}
-                </h3>
-                <p className="text-xs font-mono text-zinc-400 break-all">
-                  {symbolDetail.file_path}:L{symbolDetail.start_line}–L
-                  {symbolDetail.end_line}
-                </p>
-              </div>
-
-              {/* Actions */}
-              <div className="grid grid-cols-1 gap-2">
-                <button
-                  type="button"
-                  onClick={() => onFocusSymbolChange(symbolDetail.id)}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white transition-colors cursor-pointer"
-                >
-                  <Crosshair className="w-3.5 h-3.5" />
-                  Expand Neighborhood Here
-                </button>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onInspectSource({
-                        filePath: symbolDetail.file_path,
-                        startLine: symbolDetail.start_line,
-                        endLine: symbolDetail.end_line,
-                        symbolId: symbolDetail.id,
-                      })
-                    }
-                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer"
-                  >
-                    <FileCode2 className="w-3.5 h-3.5 text-sky-400" />
-                    View Code
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onAnalyzeImpact(symbolDetail.id)}
-                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer"
-                  >
-                    <GitFork className="w-3.5 h-3.5 text-amber-400" />
-                    Impact
-                  </button>
-                </div>
-              </div>
-
-              {symbolDetail.docstring && (
-                <div className="text-xs text-zinc-300 bg-zinc-950 border border-zinc-800 rounded-lg p-2.5">
-                  {symbolDetail.docstring}
-                </div>
-              )}
-
-              {symbolDetail.source_snippet && (
-                <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 overflow-x-auto">
-                  <pre className="text-[11px] font-mono text-zinc-300 whitespace-pre">
-                    {symbolDetail.source_snippet.slice(0, 600)}
-                  </pre>
-                </div>
-              )}
-
-              <RelationSection
-                label="Callers"
-                items={symbolDetail.callers.map((c) => c.source)}
-                onSelect={(id) => setSelectedSymbolId(id)}
-              />
-              <RelationSection
-                label="Callees"
-                items={symbolDetail.callees.map((c) => c.target)}
-                onSelect={(id) => setSelectedSymbolId(id)}
-              />
-              <RelationSection
-                label="Related Tests"
-                items={symbolDetail.related_tests.map((c) => c.source)}
-                onSelect={(id) => setSelectedSymbolId(id)}
-              />
-            </>
-          )}
-        </aside>
+                <RelationSection
+                  label="Callees"
+                  items={symbolDetail.callees.map((c) => c.target)}
+                  onSelect={(id) => setSelectedSymbolId(id)}
+                />
+                <RelationSection
+                  label="Imports"
+                  items={symbolDetail.imports.map((c) => c.target)}
+                  onSelect={(id) => setSelectedSymbolId(id)}
+                />
+                <RelationSection
+                  label="Importers"
+                  items={symbolDetail.importers.map((c) => c.source)}
+                  onSelect={(id) => setSelectedSymbolId(id)}
+                />
+                <RelationSection
+                  label="Related Tests"
+                  items={symbolDetail.related_tests.map((c) => c.source)}
+                  onSelect={(id) => setSelectedSymbolId(id)}
+                />
+              </>
+            )}
+          </aside>
+        )}
       </div>
     </div>
   );

@@ -1,0 +1,26 @@
+# Environment
+.env
+*.env.local
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+*.db
+*.db-wal
+*.db-shm
+workspace/
+backend/workspace/
+
+# Frontend / Node
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.vite/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
